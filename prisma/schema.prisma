@@ -1,0 +1,228 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["fullTextSearch"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------
+// ENUMS
+// ------------------------------------------------------
+
+enum Role {
+  ORG_ADMIN @map("org_admin")
+  MEMBER    @map("member")
+
+  @@map("role")
+}
+
+enum TaskStatus {
+  TODO        @map("todo")
+  IN_PROGRESS @map("in_progress")
+  REVIEW      @map("review")
+  DONE        @map("done")
+
+  @@map("task_status")
+}
+
+enum TaskPriority {
+  LOW    @map("low")
+  MEDIUM @map("medium")
+  HIGH   @map("high")
+  URGENT @map("urgent")
+
+  @@map("task_priority")
+}
+
+// ------------------------------------------------------
+// MODELS
+// ------------------------------------------------------
+
+/// Multi-tenant boundary entity. All tenant resources cascade on organization deletion.
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  members       OrgMember[]
+  projects      Project[]
+  tasks         Task[]
+  refreshTokens RefreshToken[]
+
+  @@map("organizations")
+}
+
+/// Global user account that can belong to multiple organizations with distinct roles.
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  memberships         OrgMember[]
+  createdProjects     Project[]        @relation("ProjectCreator")
+  createdTasks        Task[]           @relation("TaskCreator")
+  taskAssignments     TaskAssignment[] @relation("TaskAssignee")
+  givenAssignments    TaskAssignment[] @relation("TaskAssignedBy")
+  comments            Comment[]
+  refreshTokens       RefreshToken[]
+
+  @@index([email])
+  @@map("users")
+}
+
+/// Join table for organization membership with Role-Based Access Control (RBAC).
+model OrgMember {
+  id        String   @id @default(uuid())
+  orgId     String   @map("org_id")
+  userId    String   @map("user_id")
+  role      Role     @default(MEMBER)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Foreign keys: Cascade on deletion of parent organization or user.
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Indexes:
+  // 1. Composite unique prevents duplicate membership in the same organization.
+  // 2. [userId] optimizes user organization listing and lookup.
+  // 3. [orgId, role] accelerates RBAC role verification queries.
+  @@unique([orgId, userId])
+  @@index([userId])
+  @@index([orgId, role])
+  @@map("org_members")
+}
+
+/// Stored refresh tokens supporting token rotation, theft detection, and multi-device revocation.
+model RefreshToken {
+  id              String    @id @default(uuid())
+  tokenHash       String    @unique @map("token_hash")
+  userId          String    @map("user_id")
+  orgId           String    @map("org_id")
+  expiresAt       DateTime  @map("expires_at")
+  revokedAt       DateTime? @map("revoked_at")
+  replacedByToken String?   @map("replaced_by_token")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  // Foreign keys: Cascade when parent user or organization is deleted.
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  // Indexes:
+  // 1. [tokenHash] for O(1) token verification during /auth/refresh.
+  // 2. [userId, orgId] for fast bulk token revocation on /auth/logout-all.
+  @@index([tokenHash])
+  @@index([userId, orgId])
+  @@map("refresh_tokens")
+}
+
+/// Tenant-scoped project entity supporting soft deletes.
+model Project {
+  id          String    @id @default(uuid())
+  orgId       String    @map("org_id")
+  name        String
+  description String?
+  createdById String    @map("created_by_id")
+  deletedAt   DateTime? @map("deleted_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  // Foreign keys: Cascade on Org deletion; Restrict User deletion to preserve author audit trails.
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation("ProjectCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  tasks        Task[]
+
+  // Indexes:
+  // 1. [orgId, deletedAt] enables index-only scans for active tenant projects.
+  // 2. [createdById] accelerates user activity tracking and creator queries.
+  @@index([orgId, deletedAt])
+  @@index([createdById])
+  @@map("projects")
+}
+
+/// Tenant and project-scoped task supporting priority, status, assignments, soft deletion, and search.
+model Task {
+  id          String       @id @default(uuid())
+  orgId       String       @map("org_id")
+  projectId   String       @map("project_id")
+  title       String
+  description String?
+  status      TaskStatus   @default(TODO)
+  priority    TaskPriority @default(MEDIUM)
+  dueDate     DateTime?    @map("due_date")
+  createdById String       @map("created_by_id")
+  deletedAt   DateTime?    @map("deleted_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+
+  // Foreign keys: Cascade on Org or Project deletion; Restrict User deletion for creator integrity.
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  project      Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation("TaskCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  assignments  TaskAssignment[]
+  comments     Comment[]
+
+  // Indexes:
+  // 1. [orgId, deletedAt] guarantees multi-tenant scoped lookups ignore soft-deleted records.
+  // 2. [projectId, status, deletedAt] optimizes the GET /api/projects/dashboard status aggregation.
+  // 3. [orgId, status, priority, deletedAt] satisfies multi-column filtering in task listings.
+  // 4. [dueDate] provides efficient range scans for deadline queries.
+  @@index([orgId, deletedAt])
+  @@index([projectId, status, deletedAt])
+  @@index([orgId, status, priority, deletedAt])
+  @@index([dueDate])
+  @@map("tasks")
+}
+
+/// Many-to-many relationship linking tasks to assigned users with assigner tracking.
+model TaskAssignment {
+  id           String   @id @default(uuid())
+  taskId       String   @map("task_id")
+  userId       String   @map("user_id")
+  assignedById String?  @map("assigned_by_id")
+  assignedAt   DateTime @default(now()) @map("assigned_at")
+
+  // Foreign keys: Cascade on Task or User deletion; SetNull if assigner is removed.
+  task       Task  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user       User  @relation("TaskAssignee", fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy User? @relation("TaskAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  // Indexes:
+  // 1. Composite unique prevents duplicate assignment of a user to the same task.
+  // 2. [userId] optimizes user-assigned task queries (GET /api/tasks?assignee=userId).
+  // 3. [taskId] accelerates assignment fetching per task.
+  @@unique([taskId, userId])
+  @@index([userId])
+  @@index([taskId])
+  @@map("task_assignments")
+}
+
+/// Chronological task comments authored by authenticated users.
+model Comment {
+  id        String   @id @default(uuid())
+  taskId    String   @map("task_id")
+  userId    String   @map("user_id")
+  content   String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Foreign keys: Cascade on Task or User deletion.
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Indexes:
+  // [taskId, createdAt] enables fast chronological comment pagination per task.
+  @@index([taskId, createdAt])
+  @@map("comments")
+}
+

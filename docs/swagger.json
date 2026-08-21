@@ -1,0 +1,24 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "TaskFlow Multi-Tenant Backend API",
+    "version": "1.0.0",
+    "description": "Production-ready, multi-tenant project management backend system with JWT auth, role-based access control, task lifecycle management, background queues, and PostgreSQL full-text search."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:3000",
+      "description": "Local Development Server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  }
+}
+
